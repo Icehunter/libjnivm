@@ -1,8 +1,29 @@
 #include <baron/baron.h>
+#include <jnivm/throwable.h>
 #include <iostream>
 #include <stdexcept>
 
 using namespace Baron;
+
+// FindClass must fail like ART for names that are not JVM binary names.
+// pairip passes encrypted buffers and probe strings through here; a
+// synthesized handle is something no Android device ever returns.
+static bool plausibleJvmName(const char *name) {
+    if (!name || !name[0])
+        return false;
+    if (name[0] == '[') // array descriptor
+        return true;
+    bool hasSlash = false;
+    for (const char *p = name; *p; ++p) {
+        unsigned char c = static_cast<unsigned char>(*p);
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '/';
+        if (!ok)
+            return false;
+        hasSlash |= (c == '/');
+    }
+    return hasSlash;
+}
 
 Baron::Jvm::Jvm() : FakeJni::Jvm(true, false) {
     initialize();
@@ -25,11 +46,20 @@ std::shared_ptr<jnivm::ENV> Baron::Jvm::CreateEnv() {
         jclass ret = GetNativeInterfaceTemplate<true>().FindClass(env, name);
         if(ret)
             return ret;
-        if(!static_cast<Baron::Jvm*>(jnivm::ENV::FromJNIEnv(env)->GetVM())->isClassDenied(name)) {
-            return GetNativeInterfaceTemplate<false>().FindClass(env, name);
-            // return jnivm::ENV::FromJNIEnv(env)->GetNativeInterface().FindClass(env, name);
+        auto *jvmPtr = static_cast<Baron::Jvm*>(jnivm::ENV::FromJNIEnv(env)->GetVM());
+        if(jvmPtr->isClassDenied(name))
+            return nullptr;
+        if(!plausibleJvmName(name)) {
+            auto th = std::make_shared<jnivm::Throwable>();
+            try {
+                throw std::runtime_error("NoClassDefFoundError");
+            } catch(...) {
+                th->except = std::current_exception();
+            }
+            jnivm::ENV::FromJNIEnv(env)->current_exception = th;
+            return nullptr;
         }
-        return nullptr;
+        return GetNativeInterfaceTemplate<false>().FindClass(env, name);
     };
     tmpl.GetMethodID = [](JNIEnv *env, jclass c, const char *n, const char *s) -> jmethodID {
         jmethodID ret = GetNativeInterfaceTemplate<true>().GetMethodID(env, c, n, s);

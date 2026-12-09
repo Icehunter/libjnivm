@@ -1,7 +1,20 @@
 #include <jnivm/class.h>
+#include <jnivm/throwable.h>
 #include "array.hpp"
 
 using namespace jnivm;
+
+namespace {
+void throwAioobe(JNIEnv *env) {
+    auto th = std::make_shared<Throwable>();
+    try {
+        throw std::runtime_error("ArrayIndexOutOfBoundsException");
+    } catch(...) {
+        th->except = std::current_exception();
+    }
+    ENV::FromJNIEnv(env)->current_exception = th;
+}
+} // namespace
 
 jsize jnivm::GetArrayLength(JNIEnv *env, jarray a) {
     return a ? JNITypes<std::shared_ptr<Array<void>>>::JNICast(ENV::FromJNIEnv(env), a)->getSize() : 0;
@@ -21,10 +34,30 @@ jobjectArray jnivm::NewObjectArray(JNIEnv * env, jsize length, jclass c, jobject
     return JNITypes<std::shared_ptr<Array<Object>>>::ToJNIType(ENV::FromJNIEnv(env), arr);
 }
 jobject jnivm::GetObjectArrayElement(JNIEnv *env, jobjectArray a, jsize i ) {
-    return JNITypes<std::shared_ptr<Object>>::ToJNIType(ENV::FromJNIEnv(env), (std::shared_ptr<Object>) (*JNITypes<std::shared_ptr<Array<Object>>>::JNICast(ENV::FromJNIEnv(env), a))[i]);
+    if(!a)
+        return nullptr;
+    auto arr = JNITypes<std::shared_ptr<Array<Object>>>::JNICast(ENV::FromJNIEnv(env), a);
+    if(!arr)
+        return nullptr;
+    jsize n = arr->getSize();
+    if(i < 0 || i >= n) {
+        throwAioobe(env);
+        return nullptr;
+    }
+    return JNITypes<std::shared_ptr<Object>>::ToJNIType(ENV::FromJNIEnv(env), (std::shared_ptr<Object>) (*arr)[i]);
 }
 void jnivm::SetObjectArrayElement(JNIEnv *env, jobjectArray a, jsize i, jobject v) {
-    (*JNITypes<std::shared_ptr<Array<Object>>>::JNICast(ENV::FromJNIEnv(env), a))[i] = v ? JNITypes<std::shared_ptr<Object>>::JNICast(ENV::FromJNIEnv(env), v) : nullptr;
+    if(!a)
+        return;
+    auto arr = JNITypes<std::shared_ptr<Array<Object>>>::JNICast(ENV::FromJNIEnv(env), a);
+    if(!arr)
+        return;
+    jsize n = arr->getSize();
+    if(i < 0 || i >= n) {
+        throwAioobe(env);
+        return;
+    }
+    (*arr)[i] = v ? JNITypes<std::shared_ptr<Object>>::JNICast(ENV::FromJNIEnv(env), v) : nullptr;
 }
 
 template <class T> typename JNITypes<T>::Array jnivm::NewArray(JNIEnv * env, jsize length) {

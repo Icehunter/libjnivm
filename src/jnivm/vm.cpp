@@ -12,6 +12,8 @@
 #include "internal/log.h"
 #include <jnivm/weak.h>
 #include <stdexcept>
+#include <map>
+#include <cstdint>
 
 using namespace jnivm;
 
@@ -207,12 +209,9 @@ void DeleteLocalRef(JNIEnv * env, jobject obj) {
 	DeleteLocalRef(env, JNITypes<std::shared_ptr<Object>>::JNICast(ENV::FromJNIEnv(env), obj));
 };
 jboolean IsSameObject(JNIEnv *env, jobject lobj, jobject robj) {
-	if(lobj == robj) {
-		return true;
-	}
-	auto l = JNITypes<std::shared_ptr<Object>>::JNICast(ENV::FromJNIEnv(env), lobj);
-	auto r = JNITypes<std::shared_ptr<Object>>::JNICast(ENV::FromJNIEnv(env), robj);
-	return l.get() == r.get();
+	// jobject values are raw Object pointers here, so pointer equality is the
+	// answer. Unpacking via dynamic_cast faults on NULL or stale slot values.
+	return lobj == robj ? JNI_TRUE : JNI_FALSE;
 };
 jobject NewLocalRef(JNIEnv * env, std::shared_ptr<Object> obj) {
 #ifdef EnableJNIVMGC
@@ -234,8 +233,21 @@ jint EnsureLocalCapacity(JNIEnv * env, jint cap) {
 	return 0;
 };
 jobject AllocObject(JNIEnv *env, jclass cl) {
-	LOG("JNIVM", "Not Implemented Method AllocObject called");
-	return nullptr;
+	auto clazz = JNITypes<std::shared_ptr<jnivm::Class>>::JNICast(ENV::FromJNIEnv(env), cl);
+	if(!clazz) {
+		LOG("JNIVM", "AllocObject failed, class is nullptr");
+		return nullptr;
+	}
+	LOG("JNIVM", "AllocObject class=`%s`", clazz->nativeprefix.data());
+	// Classes with a native type must come from their factory lambda so later
+	// JNICast dynamic_casts land on the right struct; everything else gets a
+	// bare Object carrying the class pointer.
+	if(clazz->Instantiate) {
+		return JNITypes<std::shared_ptr<Object>>::ToJNIReturnType(ENV::FromJNIEnv(env), clazz->Instantiate(ENV::FromJNIEnv(env)));
+	}
+	auto obj = std::make_shared<Object>();
+	obj->clazz = clazz;
+	return JNITypes<std::shared_ptr<Object>>::ToJNIReturnType(ENV::FromJNIEnv(env), obj);
 };
 
 jclass GetObjectClass(JNIEnv *env, jobject jo) {
@@ -293,12 +305,52 @@ jint UnregisterNatives(JNIEnv *env, jclass c) {
 	return 0;
 };
 
+// Monitors are keyed by handle value. pairip's object slots can hold stale or
+// garbage handles and dynamic_casting those faults (see IsSameObject above),
+// so never dereference o here. Same handle still serializes like a Java
+// monitor; an Exit for a handle that was never Entered is ignored.
+struct MonitorSlot {
+	std::recursive_mutex mtx;
+	std::mutex depth_mtx;
+	int depth = 0;
+};
+static std::mutex g_monitor_map_mtx;
+static std::map<uintptr_t, std::shared_ptr<MonitorSlot>> g_monitors;
+
+static std::shared_ptr<MonitorSlot> GetMonitorSlot(uintptr_t key, bool create) {
+	std::lock_guard<std::mutex> lock(g_monitor_map_mtx);
+	auto it = g_monitors.find(key);
+	if(it != g_monitors.end()) return it->second;
+	if(!create) return nullptr;
+	return g_monitors.emplace(key, std::make_shared<MonitorSlot>()).first->second;
+}
+
 jint MonitorEnter(JNIEnv *env, jobject o) {
-	JNITypes<std::shared_ptr<jnivm::Object>>::JNICast(ENV::FromJNIEnv(env), o)->lock.lock.lock();
+	auto key = reinterpret_cast<uintptr_t>(o);
+	if(!key) return 0;
+	auto slot = GetMonitorSlot(key, true);
+	{
+		std::lock_guard<std::mutex> lock(slot->depth_mtx);
+		++slot->depth;
+	}
+	slot->mtx.lock();
 	return 0;
 };
 jint MonitorExit(JNIEnv *env, jobject o) {
-	JNITypes<std::shared_ptr<jnivm::Object>>::JNICast(ENV::FromJNIEnv(env), o)->lock.lock.unlock();
+	auto key = reinterpret_cast<uintptr_t>(o);
+	if(!key) return 0;
+	auto slot = GetMonitorSlot(key, false);
+	if(!slot)
+		return 0;
+	bool unlock = false;
+	{
+		std::lock_guard<std::mutex> lock(slot->depth_mtx);
+		if(slot->depth > 0) {
+			--slot->depth;
+			unlock = true;
+		}
+	}
+	if(unlock) slot->mtx.unlock();
 	return 0;
 }
 
